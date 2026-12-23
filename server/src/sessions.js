@@ -44,7 +44,7 @@ function errorInfo(error) {
  * ni raisonnements, instructions système réduites à une mention. Un historique brut pèse plusieurs
  * centaines de Ko.
  */
-function normalize(message) {
+export function normalize(message) {
   const time = message.time?.created ?? null;
   switch (message.type) {
     case 'user':

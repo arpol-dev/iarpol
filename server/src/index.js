@@ -8,6 +8,7 @@ import { finishSession, markViewed, sendPrompt, sessionDetail, SESSION_ID_RE } f
 import { listPlugins, saveSkill, skillDetail, SKILL_ID_RE, SKILL_MAX } from './skills.js';
 import { getSnapshot, subscribe } from './state.js';
 import { ensureWebhookConfig, webhookRoute } from './webhook.js';
+import { claudeRoute, ensureClaudeConfig } from './claude.js';
 import { openRoute } from './openpage.js';
 
 const SSE_HEARTBEAT_MS = 25_000;
@@ -171,8 +172,10 @@ async function serveStatic(req, res) {
 
 const server = createServer(async (req, res) => {
   try {
-    const { pathname } = new URL(req.url, 'http://x');
+    const url = new URL(req.url, 'http://x');
+    const { pathname } = url;
     if (pathname.startsWith('/api/webhook/') && (await webhookRoute(req, res, pathname))) return;
+    if (pathname.startsWith('/api/claude/') && (await claudeRoute(req, res, url))) return;
     if (pathname.startsWith('/open/') && (await openRoute(req, res, pathname))) return;
     const session = pathname.match(SESSION_ROUTE);
     if (session) return await sessionRoute(req, res, session[1], session[2]);
@@ -199,4 +202,5 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`IArPol en écoute sur http://${HOST}:${PORT}`);
   ensureWebhookConfig();
+  ensureClaudeConfig();
 });
