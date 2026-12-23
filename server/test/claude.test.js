@@ -161,12 +161,16 @@ test('envoi d’un message suivant, puis lecture de la réponse avec after et wa
   assert.ok(state.cursor);
 });
 
-test('sans after : état immédiat, sans attendre', async () => {
+test('sans wait : état immédiat, sans attendre ; sans after avec wait : première réponse', async () => {
   const { id } = await (await create()).json();
   const started = Date.now();
-  const state = await (await api(`/api/claude/sessions/${id}?wait=30`)).json();
+  const state = await (await api(`/api/claude/sessions/${id}`)).json();
   assert.ok(Date.now() - started < 2000);
-  assert.ok(['running', 'idle'].includes(state.status));
+  assert.equal(state.status, 'running');
+  const first = await (await api(`/api/claude/sessions/${id}?wait=10`)).json();
+  assert.equal(first.done, true);
+  assert.equal(first.status, 'idle');
+  assert.ok(first.messages.some((m) => m.role === 'assistant' && m.text === 'Reçu : Bonjour'));
 });
 
 test('une demande de permission en attente remonte immédiatement comme needs', async () => {

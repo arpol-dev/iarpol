@@ -29,6 +29,7 @@ const PROMPT_MAX = 20_000;
 const WAIT_MAX_S = 60;
 const POLL_STEP_MS = 1000;
 const PAGE = 200;
+const RECENT_MAX = 50;
 const RATE_PER_MIN = Number(process.env.IARPOL_CLAUDE_RATE_PER_MIN ?? 120);
 const AFTER_RE = /^[A-Za-z0-9_-]{1,80}$/;
 
@@ -177,7 +178,7 @@ function forClaude(m) {
 async function sessionView(id, after) {
   const state = await readState(id);
   const index = after ? state.raw.findIndex((m) => m.id === after) : -1;
-  const fresh = after ? (index < 0 ? state.raw : state.raw.slice(index + 1)) : [];
+  const fresh = after ? (index < 0 ? state.raw : state.raw.slice(index + 1)) : state.raw.slice(-RECENT_MAX);
   const done = fresh.some((m) => m.role === 'idle' || (m.role === 'assistant' && m.completed));
   return {
     status: state.status,
@@ -192,12 +193,16 @@ async function sessionView(id, after) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Sans `after` : état immédiat. Avec `after` : attend une réponse terminée, un besoin de réponse, ou `wait` secondes. */
+/**
+ * Sans `wait` : état immédiat. Avec `wait` : attend une réponse terminée (après `after`, ou depuis le
+ * début de la session si `after` est absent, ex. première réponse d'une session neuve), un besoin de
+ * réponse, ou la fin du délai.
+ */
 async function longPoll(id, after, waitS) {
   const deadline = Date.now() + waitS * 1000;
   for (;;) {
     const view = await sessionView(id, after);
-    if (!after || view.status === 'needs' || (view.done && view.status !== 'running') || Date.now() >= deadline) {
+    if (waitS === 0 || view.status === 'needs' || (view.done && view.status !== 'running') || Date.now() >= deadline) {
       return view;
     }
     await sleep(POLL_STEP_MS);
