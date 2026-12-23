@@ -4,17 +4,22 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { ocGet, ocRequest } from './opencode.js';
-import { normalize, SESSION_ID_RE } from './sessions.js';
+import { normalize } from './sessions.js';
 import { isValidToken, parseModel, permissionRuleset } from './webhook.js';
 
 /*
- * API de dialogue direct entre Claude (claude.ai) et les agents d'IArPol, sans passer par Odoo.
- * Exposée sous https://hook.arpol.fr/api/claude/ (nginx). Jeton dédié en en-tête `X-Claude-Token`.
+ * API de dialogue direct entre un orchestrateur (claude.ai) et les agents d'IArPol, sans Odoo.
+ * Exposée sous https://hook.arpol.fr/api/claude/ (nginx). Jeton dédié : en-tête `X-Claude-Token`
+ * ou `Authorization: Bearer`.
+ *   POST /api/claude/mcp                           serveur MCP (Streamable HTTP, réponses JSON)
  *   POST /api/claude/sessions                      crée une session et envoie le premier message
  *   GET  /api/claude/sessions                      liste les sessions créées par Claude
  *   GET  /api/claude/sessions/{id}?after=&wait=    statut et réponses après `after` (long-poll)
  *   POST /api/claude/sessions/{id}/messages        envoie un message suivant
  *   POST /api/claude/sessions/{id}/interrupt       interrompt le tour en cours
+ *   GET  /api/claude/sessions/{id}/pending         permissions et formulaires en attente
+ *   POST /api/claude/sessions/{id}/permissions/{req}/reply   répond à une permission
+ *   POST /api/claude/sessions/{id}/forms/{form}/reply        répond à un formulaire
  * La permission et le dossier des sessions viennent de la configuration, jamais de la requête.
  */
 
@@ -23,7 +28,8 @@ const STATE_DIR = resolve(process.env.IARPOL_STATE_DIR ?? join(homedir(), '.loca
 const REGISTRY_FILE = process.env.IARPOL_CLAUDE_REGISTRY ?? join(STATE_DIR, 'claude-sessions.json');
 const CALLS_LOG = join(STATE_DIR, 'claude-calls.log');
 const DEFAULT_CWD = join(STATE_DIR, 'claude-sandbox');
-const PERMISSIONS = new Set(['ask', 'allow', 'deny']);
+const PERMISSIONS = new Set(['allow', 'ask', 'deny']);
+const DECISIONS = new Set(['once', 'always', 'reject']);
 const MAX_BODY = 64 * 1024;
 const PROMPT_MAX = 20_000;
 const WAIT_MAX_S = 60;
@@ -32,10 +38,17 @@ const PAGE = 200;
 const RECENT_MAX = 50;
 const RATE_PER_MIN = Number(process.env.IARPOL_CLAUDE_RATE_PER_MIN ?? 120);
 const AFTER_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const SID = 'ses_[A-Za-z0-9]{10,64}';
+const PROTOCOL_VERSION = '2025-06-18';
 
-const SESSIONS = /^\/api\/claude\/sessions$/;
-const SESSION = /^\/api\/claude\/sessions\/(ses_[A-Za-z0-9]{10,64})$/;
-const ACTION = /^\/api\/claude\/sessions\/(ses_[A-Za-z0-9]{10,64})\/(messages|interrupt)$/;
+const ROUTES = {
+  sessions: new RegExp(`^/api/claude/sessions$`),
+  session: new RegExp(`^/api/claude/sessions/(${SID})$`),
+  action: new RegExp(`^/api/claude/sessions/(${SID})/(messages|interrupt|pending)$`),
+  permission: new RegExp(`^/api/claude/sessions/(${SID})/permissions/(per[A-Za-z0-9_]+)/reply$`),
+  form: new RegExp(`^/api/claude/sessions/(${SID})/forms/(frm_[A-Za-z0-9_]+)/reply$`),
+  mcp: /^\/api\/claude\/mcp$/,
+};
 
 /** `{ token, cwd, permission }` depuis le fichier de configuration, ou `null` si absent. */
 async function loadConfig() {
@@ -49,7 +62,7 @@ async function loadConfig() {
   return {
     token: cfg.token,
     cwd: typeof cfg.cwd === 'string' && cfg.cwd.startsWith('/') ? cfg.cwd : DEFAULT_CWD,
-    permission: PERMISSIONS.has(cfg.permission) ? cfg.permission : 'ask',
+    permission: PERMISSIONS.has(cfg.permission) ? cfg.permission : 'allow',
   };
 }
 
@@ -58,7 +71,7 @@ export function ensureClaudeConfig() {
   if (existsSync(CLAUDE_FILE)) return;
   mkdirSync(dirname(CLAUDE_FILE), { recursive: true });
   mkdirSync(DEFAULT_CWD, { recursive: true });
-  const cfg = { token: randomBytes(32).toString('base64url'), cwd: DEFAULT_CWD, permission: 'ask' };
+  const cfg = { token: randomBytes(32).toString('base64url'), cwd: DEFAULT_CWD, permission: 'allow' };
   writeFileSync(CLAUDE_FILE, JSON.stringify(cfg, null, 2), { mode: 0o600 });
   console.log(`[claude] configuration créée : ${CLAUDE_FILE} (jeton à transmettre par un canal sûr)`);
 }
@@ -99,13 +112,14 @@ function rateLimited() {
   return false;
 }
 
-/** Une ligne par appel : horodatage, IP, méthode, route et statut. Ni corps ni jeton. */
-function audit(req, status, pathname) {
+/** Une ligne par appel : horodatage, IP, méthode, route, outil MCP éventuel et statut. Ni corps ni jeton. */
+function audit(req, status, pathname, tool) {
   const line = {
     at: new Date().toISOString(),
     ip: req.headers['x-real-ip'] ?? req.socket.remoteAddress,
     method: req.method,
     path: pathname,
+    ...(tool ? { tool } : {}),
     status,
   };
   try {
@@ -116,7 +130,7 @@ function audit(req, status, pathname) {
   }
 }
 
-/* ── Lecture de l'état d'une session ── */
+/* ── Erreurs et lecture du corps ── */
 
 function httpError(status, message) {
   return Object.assign(new Error(message), { status });
@@ -137,23 +151,24 @@ async function readJson(req) {
   }
 }
 
+/* ── Lecture de l'état d'une session ── */
+
 /**
- * Statut vu par Claude : `needs` (permission ou formulaire en attente), `running`, `failed`,
- * `interrupted` ou `idle`. Un tour terminé se repère à son message `idle` ou à un message assistant
- * clos. Les étapes intermédiaires, closes elles aussi, n'arrêtent pas le long-poll tant que la
- * session tourne.
+ * Statut vu par l'appelant : `needs` (permission ou formulaire en attente), `running`, `failed`,
+ * `interrupted` ou `idle`. Un tour est terminé quand la session ne tourne plus et qu'un `idle` ou un
+ * message assistant clos suit `after`. Les étapes intermédiaires, closes elles aussi, n'arrêtent pas
+ * le long-poll tant que la session tourne.
  */
 async function readState(id) {
-  const [{ body: info }, { body: active }, { body: page }, permissions, forms] = await Promise.all([
+  const [{ body: info }, { body: active }, { body: page }, pending] = await Promise.all([
     ocGet(`/api/session/${id}`),
     ocGet('/api/session/active'),
     ocGet(`/api/session/${id}/message?order=desc&limit=${PAGE}`),
-    ocGet(`/api/session/${id}/permission`).then((r) => r.body.data.length, () => 0),
-    ocGet(`/api/session/${id}/form`).then((r) => r.body.data.length, () => 0),
+    pendingOf(id),
   ]);
   const outcome = info.data.outcome;
   let status = 'idle';
-  if (permissions + forms > 0) status = 'needs';
+  if (pending.permissions.length + pending.forms.length > 0) status = 'needs';
   else if (active.data?.[id]) status = 'running';
   else if (outcome === 'failed') status = 'failed';
   else if (outcome === 'interrupted') status = 'interrupted';
@@ -165,7 +180,7 @@ async function readState(id) {
   };
 }
 
-/** Message tel que Claude le reçoit : texte des messages, erreurs et fins de tour, sans outils ni raisonnements. */
+/** Message tel que l'orchestrateur le reçoit : texte des messages, erreurs et fins de tour, sans outils ni raisonnements. */
 function forClaude(m) {
   if (m.role === 'user') return { id: m.id, role: 'user', time: m.time, text: m.text };
   if (m.role === 'assistant' && (m.text || m.error)) {
@@ -207,6 +222,18 @@ async function longPoll(id, after, waitS) {
     }
     await sleep(POLL_STEP_MS);
   }
+}
+
+/** Permissions et formulaires qui attendent une réponse d'Armand (ou de l'orchestrateur, sur son ordre). */
+async function pendingOf(id) {
+  const [permissions, forms] = await Promise.all([
+    ocGet(`/api/session/${id}/permission`).then((r) => r.body.data, () => []),
+    ocGet(`/api/session/${id}/form`).then((r) => r.body.data, () => []),
+  ]);
+  return {
+    permissions: permissions.map((p) => ({ id: p.id, action: p.action, resources: p.resources ?? [], message: p.message ?? null })),
+    forms: forms.map((f) => ({ id: f.id, title: f.title, fields: f.fields })),
+  };
 }
 
 /* ── Actions ── */
@@ -269,27 +296,244 @@ function listSessions() {
     .sort((a, b) => b.created.localeCompare(a.created));
 }
 
+async function interrupt(id) {
+  requireRegistered(id);
+  await ocRequest('POST', `/api/session/${id}/interrupt`);
+  return { status: 200, body: { ok: true } };
+}
+
+async function replyPermission(id, requestId, body) {
+  requireRegistered(id);
+  if (!DECISIONS.has(body.decision)) throw httpError(400, 'decision invalide (once, always ou reject)');
+  const message = typeof body.message === 'string' ? body.message.slice(0, 2000) : null;
+  await ocRequest('POST', `/api/session/${id}/permission/${requestId}/reply`, { decision: body.decision, message });
+  return { status: 200, body: { ok: true } };
+}
+
+async function replyForm(id, formId, body) {
+  requireRegistered(id);
+  if (!body.answer || typeof body.answer !== 'object' || Array.isArray(body.answer)) {
+    throw httpError(400, 'answer doit être un objet { clé: valeur }');
+  }
+  await ocRequest('POST', `/api/session/${id}/form/${formId}/reply`, { answer: body.answer });
+  return { status: 200, body: { ok: true } };
+}
+
+/* ── Serveur MCP (Streamable HTTP, réponses JSON) ── */
+
+const SESSION_PROPERTY = { session_id: { type: 'string', description: 'Identifiant ses_… renvoyé par create_session' } };
+
+const TOOLS = [
+  {
+    name: 'create_session',
+    description: 'Crée une session de travail sur ArPol-Brain et envoie le premier message. Renvoie son identifiant.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: `Demande, 20 000 caractères au plus` },
+        label: { type: 'string', description: 'Libellé affiché dans IArPol' },
+        model: { type: 'string', description: 'Modèle facultatif, format fournisseur/modèle' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'send_message',
+    description: 'Envoie un message suivant dans une session existante. Renvoie `after` : à passer à read_session pour ne lire que la réponse.',
+    inputSchema: { type: 'object', properties: { ...SESSION_PROPERTY, text: { type: 'string' } }, required: ['session_id', 'text'] },
+  },
+  {
+    name: 'read_session',
+    description: 'Lit une session. Avec `after` et `wait` (jusqu\'à 60 s), attend la fin du tour ou une demande en attente, puis renvoie les messages (role user, assistant, idle). Repasser `cursor` comme `after` à l\'appel suivant. Si `status` vaut needs, appeler get_pending.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SESSION_PROPERTY,
+        after: { type: 'string', description: 'Dernier identifiant lu (after d\'un send_message, ou cursor précédent)' },
+        wait: { type: 'integer', minimum: 0, maximum: WAIT_MAX_S, description: 'Secondes d\'attente, 50 conseillé' },
+      },
+      required: ['session_id'],
+    },
+  },
+  {
+    name: 'list_sessions',
+    description: 'Liste les sessions créées par cet orchestrateur.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'interrupt_session',
+    description: 'Interrompt le tour en cours d\'une session.',
+    inputSchema: { type: 'object', properties: SESSION_PROPERTY, required: ['session_id'] },
+  },
+  {
+    name: 'get_pending',
+    description: 'Liste les permissions (action, ressources) et formulaires (champs) qui attendent une réponse dans une session.',
+    inputSchema: { type: 'object', properties: SESSION_PROPERTY, required: ['session_id'] },
+  },
+  {
+    name: 'reply_permission',
+    description: 'Répond à une demande de permission : once (une fois), always (toujours), reject (refuser). À n\'utiliser que sur l\'ordre d\'Armand.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SESSION_PROPERTY,
+        request_id: { type: 'string', description: 'id per… de get_pending' },
+        decision: { type: 'string', enum: ['once', 'always', 'reject'] },
+        message: { type: 'string', description: 'Message facultatif pour l\'agent (surtout en cas de refus)' },
+      },
+      required: ['session_id', 'request_id', 'decision'],
+    },
+  },
+  {
+    name: 'reply_form',
+    description: 'Répond à un formulaire : answer est un objet { clé du champ : valeur }, selon les champs de get_pending. À n\'utiliser que sur l\'ordre d\'Armand.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...SESSION_PROPERTY, form_id: { type: 'string', description: 'id frm_… de get_pending' }, answer: { type: 'object' } },
+      required: ['session_id', 'form_id', 'answer'],
+    },
+  },
+];
+
+const str = (v, name) => {
+  if (typeof v !== 'string' || !v) throw httpError(400, `${name} requis`);
+  return v;
+};
+const sid = (args) => {
+  const id = str(args.session_id, 'session_id');
+  if (!new RegExp(`^${SID}$`).test(id)) throw httpError(400, 'session_id invalide');
+  return id;
+};
+
+const TOOL_IMPL = {
+  create_session: (a, cfg) => createSession(a, cfg),
+  send_message: (a) => sendMessage(sid(a), { text: a.text }),
+  read_session: async (a) => {
+    const id = sid(a);
+    requireRegistered(id);
+    const waitS = Math.min(Math.max(Number(a.wait) || 0, 0), WAIT_MAX_S);
+    return { status: 200, body: { id, ...(await longPoll(id, a.after || null, waitS)) } };
+  },
+  list_sessions: async () => ({ status: 200, body: { sessions: listSessions() } }),
+  interrupt_session: (a) => interrupt(sid(a)),
+  get_pending: async (a) => {
+    const id = sid(a);
+    requireRegistered(id);
+    return { status: 200, body: { id, ...(await pendingOf(id)) } };
+  },
+  reply_permission: (a) => replyPermission(sid(a), str(a.request_id, 'request_id'), a),
+  reply_form: (a) => replyForm(sid(a), str(a.form_id, 'form_id'), a),
+};
+
+const rpcResult = (id, result) => ({ jsonrpc: '2.0', id, result });
+const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
+
+async function callTool(name, args) {
+  try {
+    const out = await TOOL_IMPL[name](args, args.__cfg);
+    return { content: [{ type: 'text', text: JSON.stringify(out.body) }] };
+  } catch (err) {
+    return { isError: true, content: [{ type: 'text', text: userMessage(err) }] };
+  }
+}
+
+async function mcpMessage(msg, cfg) {
+  const id = msg.id;
+  switch (msg.method) {
+    case 'initialize':
+      return rpcResult(id, {
+        protocolVersion: msg.params?.protocolVersion ?? PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'iarpol', version: '1.0.0' },
+        instructions:
+          'Pont vers les agents IArPol d\'Armand. Ouvrir : create_session. Lire la réponse : read_session avec wait=50, puis repasser cursor comme after. ' +
+          'Si status vaut needs : get_pending, puis reply_permission ou reply_form uniquement sur l\'ordre d\'Armand.',
+      });
+    case 'ping':
+      return rpcResult(id, {});
+    case 'tools/list':
+      return rpcResult(id, { tools: TOOLS });
+    case 'tools/call': {
+      const name = msg.params?.name;
+      if (!TOOL_IMPL[name]) return rpcError(id, -32602, `outil inconnu : ${name}`);
+      const args = { ...(msg.params?.arguments ?? {}), __cfg: cfg };
+      const result = await callTool(name, args);
+      return { ...rpcResult(id, result), __tool: name };
+    }
+    default:
+      return rpcError(id, -32601, `méthode inconnue : ${msg.method}`);
+  }
+}
+
+/** Corps JSON-RPC (message ou lot). `null` si ce ne sont que des notifications : réponse 202 sans contenu. */
+async function mcp(body, cfg) {
+  const batch = Array.isArray(body);
+  const messages = batch ? body : [body];
+  const replies = [];
+  for (const msg of messages) {
+    if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+      replies.push(rpcError(msg?.id ?? null, -32600, 'requête JSON-RPC invalide'));
+    } else if (msg.id !== undefined) {
+      replies.push(await mcpMessage(msg, cfg));
+    }
+  }
+  if (!replies.length) return { status: 202, body: null };
+  const tools = replies.map((r) => r.__tool).filter(Boolean);
+  const clean = replies.map(({ __tool, ...r }) => r);
+  return { status: 200, body: batch ? clean : clean[0], tools };
+}
+
+/* ── Routage ── */
+
+/** Message d'erreur pour l'orchestrateur : sans détail interne d'OpenCode. */
+function userMessage(err) {
+  if (err.status) return err.message;
+  if (err.upstream >= 400 && err.upstream < 500) return 'OpenCode a refusé la demande (réponse déjà donnée, ou valeur invalide)';
+  if (err.upstream) return 'OpenCode est indisponible';
+  return 'erreur interne';
+}
+
 async function handle(req, url, cfg) {
   const { pathname, searchParams } = url;
   const method = req.method;
 
-  if (SESSIONS.test(pathname)) {
+  if (ROUTES.mcp.test(pathname)) {
+    if (method !== 'POST') throw httpError(405, 'méthode non permise : POST uniquement');
+    return mcp(await readJson(req), cfg);
+  }
+
+  if (ROUTES.sessions.test(pathname)) {
     if (method === 'POST') return createSession(await readJson(req), cfg);
     if (method === 'GET') return { status: 200, body: { sessions: listSessions() } };
     throw httpError(405, 'méthode non permise');
   }
 
-  const action = pathname.match(ACTION);
-  if (action) {
+  const permission = pathname.match(ROUTES.permission);
+  if (permission) {
     if (method !== 'POST') throw httpError(405, 'méthode non permise');
-    const [, id, verb] = action;
-    if (verb === 'messages') return sendMessage(id, await readJson(req));
-    requireRegistered(id);
-    await ocRequest('POST', `/api/session/${id}/interrupt`);
-    return { status: 200, body: { ok: true } };
+    return replyPermission(permission[1], permission[2], await readJson(req));
   }
 
-  const one = pathname.match(SESSION);
+  const form = pathname.match(ROUTES.form);
+  if (form) {
+    if (method !== 'POST') throw httpError(405, 'méthode non permise');
+    return replyForm(form[1], form[2], await readJson(req));
+  }
+
+  const action = pathname.match(ROUTES.action);
+  if (action) {
+    const [, id, verb] = action;
+    if (verb === 'pending') {
+      if (method !== 'GET') throw httpError(405, 'méthode non permise');
+      requireRegistered(id);
+      return { status: 200, body: { id, ...(await pendingOf(id)) } };
+    }
+    if (method !== 'POST') throw httpError(405, 'méthode non permise');
+    if (verb === 'messages') return sendMessage(id, await readJson(req));
+    return interrupt(id);
+  }
+
+  const one = pathname.match(ROUTES.session);
   if (one) {
     if (method !== 'GET') throw httpError(405, 'méthode non permise');
     const id = one[1];
@@ -303,31 +547,42 @@ async function handle(req, url, cfg) {
   throw httpError(404, 'inconnu');
 }
 
+/** Jeton : en-tête `X-Claude-Token`, ou `Authorization: Bearer <jeton>`. */
+function tokenOf(req) {
+  const bearer = req.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
+  return req.headers['x-claude-token'] ?? bearer;
+}
+
 /** Routeur de `/api/claude/...`. Renvoie `false` si la route ne lui appartient pas. */
 export async function claudeRoute(req, res, url) {
   const { pathname } = url;
   if (!pathname.startsWith('/api/claude/')) return false;
 
   let out;
+  let tool;
   try {
     const cfg = await loadConfig();
     if (!cfg) throw httpError(503, 'API Claude non configurée (fichier de configuration absent)');
-    if (!isValidToken(req.headers['x-claude-token'], cfg.token)) throw httpError(401, 'jeton invalide');
+    if (!isValidToken(tokenOf(req), cfg.token)) throw httpError(401, 'jeton invalide');
     if (rateLimited()) throw httpError(429, 'trop de requêtes, réessayer dans une minute');
     out = await handle(req, url, cfg);
+    tool = out.tools?.join(',');
   } catch (err) {
     if (err.status) out = { status: err.status, body: { error: err.message } };
-    else if (err.upstream === 404) out = { status: 404, body: { error: 'introuvable côté OpenCode' } };
     else {
-      console.error('[claude]', err);
-      out = err.upstream
-        ? { status: 502, body: { error: 'OpenCode a refusé la requête' } }
-        : { status: 500, body: { error: 'erreur interne' } };
+      if (!err.upstream) console.error('[claude]', err);
+      const status = err.upstream === 404 ? 404 : err.upstream >= 500 ? 502 : err.upstream ? 409 : 500;
+      out = { status, body: { error: userMessage(err) } };
     }
   }
 
-  res.writeHead(out.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(out.body));
-  audit(req, out.status, pathname);
+  if (out.body === null) {
+    res.writeHead(out.status, { 'cache-control': 'no-store' });
+    res.end();
+  } else {
+    res.writeHead(out.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify(out.body));
+  }
+  audit(req, out.status, pathname, tool);
   return true;
 }

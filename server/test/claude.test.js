@@ -18,7 +18,14 @@ process.env.IARPOL_STATE_DIR = dir;
 process.env.IARPOL_CLAUDE_REGISTRY = join(dir, 'claude-sessions.json');
 process.env.IARPOL_CLAUDE_RATE_PER_MIN = '100000';
 
-const fake = { sessions: new Map(), active: new Set(), pending: new Map(), messages: new Map(), requests: [], n: 0 };
+const fake = { sessions: new Map(), active: new Set(), pending: new Map(), messages: new Map(), requests: [], replies: [], n: 0 };
+let rpcId = 0;
+const rpc = (method, params) => ({ jsonrpc: '2.0', id: ++rpcId, method, params });
+const call = (name, args) => rpc('tools/call', { name, arguments: args });
+const toolResult = (reply) => {
+  assert.ok(!reply.result.isError, reply.result.content?.[0]?.text);
+  return JSON.parse(reply.result.content[0].text);
+};
 const nid = (prefix) => `${prefix}_${String(++fake.n).padStart(12, '0')}`;
 let mockServer;
 let iarpolServer;
@@ -48,6 +55,12 @@ function startMock() {
       };
       if (req.headers.authorization !== 'Basic ' + Buffer.from('opencode:mdp').toString('base64')) return send(401, {});
       const url = new URL(req.url, 'http://x');
+      const answer = url.pathname.match(/^\/api\/session\/(ses_[A-Za-z0-9]+)\/(permission|form)\/([^/]+)\/reply$/);
+      if (answer && req.method === 'POST') {
+        fake.replies.push({ sid: answer[1], kind: answer[2], rid: answer[3], payload });
+        if (answer[2] === 'permission') fake.pending.delete(answer[1]);
+        return send(200, {});
+      }
       if (req.method === 'POST' && url.pathname === '/api/session') {
         const id = nid('ses');
         const s = { id, title: payload.title, location: payload.location, permissions: payload.permissions, outcome: null, time: { created: Date.now(), updated: Date.now() }, archived: false };
@@ -210,6 +223,82 @@ test('liste des sessions de Claude, interruption, méthodes et routes inconnues'
   assert.equal(stop.status, 200);
   assert.equal((await api(`/api/claude/sessions/${id}`, { method: 'POST', body: '{}' })).status, 405);
   assert.equal((await api('/api/claude/inconnu')).status, 404);
+});
+
+const mcpCall = (body) => api('/api/claude/mcp', { method: 'POST', body: JSON.stringify(body) });
+
+test('serveur MCP : initialize, liste des outils, notification, méthode inconnue', async () => {
+  const init = await (await mcpCall(rpc('initialize', { protocolVersion: '2025-06-18' }))).json();
+  assert.equal(init.result.serverInfo.name, 'iarpol');
+  assert.ok(init.result.capabilities.tools);
+  const list = await (await mcpCall(rpc('tools/list'))).json();
+  const names = list.result.tools.map((t) => t.name);
+  for (const n of ['create_session', 'send_message', 'read_session', 'get_pending', 'reply_permission', 'reply_form']) {
+    assert.ok(names.includes(n), n);
+  }
+  const note = await mcpCall({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(note.status, 202);
+  const unknown = await (await mcpCall(rpc('foo'))).json();
+  assert.equal(unknown.error.code, -32601);
+  assert.equal((await api('/api/claude/mcp')).status, 405);
+});
+
+test('MCP : ouvrir, lire la réponse, puis répondre à une permission en attente', async () => {
+  const { id } = toolResult(await (await mcpCall(call('create_session', { prompt: 'Bonjour', label: 'MCP' }))).json());
+  assert.match(id, /^ses_/);
+  const first = toolResult(await (await mcpCall(call('read_session', { session_id: id, wait: 10 }))).json());
+  assert.equal(first.done, true);
+  const sent = toolResult(await (await mcpCall(call('send_message', { session_id: id, text: 'Suite' }))).json());
+  const read = toolResult(await (await mcpCall(call('read_session', { session_id: id, after: sent.after, wait: 10 }))).json());
+  assert.ok(read.messages.some((m) => m.text === 'Reçu : Suite'));
+
+  fake.pending.set(id, [{ id: 'per_42', action: 'shell', resources: ['date'] }]);
+  const pending = toolResult(await (await mcpCall(call('get_pending', { session_id: id }))).json());
+  assert.equal(pending.permissions[0].id, 'per_42');
+  assert.deepEqual(pending.permissions[0].resources, ['date']);
+  toolResult(await (await mcpCall(call('reply_permission', { session_id: id, request_id: 'per_42', decision: 'once' }))).json());
+  const reply = fake.replies.at(-1);
+  assert.equal(reply.rid, 'per_42');
+  assert.deepEqual(reply.payload, { decision: 'once', message: null });
+  assert.equal(fake.pending.has(id), false);
+});
+
+test('MCP : réponse à un formulaire, erreurs d’outil et sessions hors registre', async () => {
+  const { id } = toolResult(await (await mcpCall(call('create_session', { prompt: 'Bonjour' }))).json());
+  await (await mcpCall(call('read_session', { session_id: id, wait: 10 }))).json();
+  const form = toolResult(await (await mcpCall(call('reply_form', { session_id: id, form_id: 'frm_1', answer: { choix: 'oui' } }))).json());
+  assert.deepEqual(form, { ok: true });
+  assert.deepEqual(fake.replies.at(-1).payload, { answer: { choix: 'oui' } });
+
+  const badDecision = await (await mcpCall(call('reply_permission', { session_id: id, request_id: 'per_1', decision: 'maybe' }))).json();
+  assert.equal(badDecision.result.isError, true);
+  const noAnswer = await (await mcpCall(call('reply_form', { session_id: id, form_id: 'frm_1' }))).json();
+  assert.equal(noAnswer.result.isError, true);
+  const unknownSession = await (await mcpCall(call('read_session', { session_id: 'ses_000000000099' }))).json();
+  assert.equal(unknownSession.result.isError, true);
+  const unknownTool = await (await mcpCall(call('delete_everything', {}))).json();
+  assert.equal(unknownTool.error.code, -32602);
+});
+
+test('jeton accepté en Authorization: Bearer', async () => {
+  const bearer = (token) => fetch(base + '/api/claude/sessions', { headers: { authorization: `Bearer ${token}` } });
+  assert.equal((await bearer(TOKEN)).status, 200);
+  assert.equal((await bearer('faux')).status, 401);
+});
+
+test('réponses à une permission ou un formulaire via REST, avec pending', async () => {
+  const { id } = await (await create()).json();
+  await untilIdle(id);
+  fake.pending.set(id, [{ id: 'per_7', action: 'shell', resources: ['ls'] }]);
+  try {
+    const pending = await (await api(`/api/claude/sessions/${id}/pending`)).json();
+    assert.equal(pending.permissions[0].id, 'per_7');
+    const rep = await api(`/api/claude/sessions/${id}/permissions/per_7/reply`, { method: 'POST', body: JSON.stringify({ decision: 'reject', message: 'Non' }) });
+    assert.equal(rep.status, 200);
+    assert.deepEqual(fake.replies.at(-1).payload, { decision: 'reject', message: 'Non' });
+  } finally {
+    fake.pending.delete(id);
+  }
 });
 
 test('paramètres invalides : after et texte', async () => {
