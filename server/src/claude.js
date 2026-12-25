@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { ocGet, ocRequest } from './opencode.js';
+import { httpError, registeredSessions, registerSession, requireRegistered } from './registry.js';
 import { normalize } from './sessions.js';
 import { isValidToken, parseModel, permissionRuleset } from './webhook.js';
 
@@ -13,7 +14,7 @@ import { isValidToken, parseModel, permissionRuleset } from './webhook.js';
  * ou `Authorization: Bearer`.
  *   POST /api/claude/mcp                           serveur MCP (Streamable HTTP, réponses JSON)
  *   POST /api/claude/sessions                      crée une session et envoie le premier message
- *   GET  /api/claude/sessions                      liste les sessions créées par Claude
+ *   GET  /api/claude/sessions                      liste les sessions du registre (Claude et webhook Odoo)
  *   GET  /api/claude/sessions/{id}?after=&wait=    statut et réponses après `after` (long-poll)
  *   POST /api/claude/sessions/{id}/messages        envoie un message suivant
  *   POST /api/claude/sessions/{id}/interrupt       interrompt le tour en cours
@@ -25,7 +26,6 @@ import { isValidToken, parseModel, permissionRuleset } from './webhook.js';
 
 const CLAUDE_FILE = process.env.IARPOL_CLAUDE_FILE ?? join(homedir(), '.config/iarpol/claude.json');
 const STATE_DIR = resolve(process.env.IARPOL_STATE_DIR ?? join(homedir(), '.local/state/iarpol'));
-const REGISTRY_FILE = process.env.IARPOL_CLAUDE_REGISTRY ?? join(STATE_DIR, 'claude-sessions.json');
 const CALLS_LOG = join(STATE_DIR, 'claude-calls.log');
 const DEFAULT_CWD = join(STATE_DIR, 'claude-sandbox');
 const PERMISSIONS = new Set(['allow', 'ask', 'deny']);
@@ -36,6 +36,7 @@ const WAIT_MAX_S = 60;
 const POLL_STEP_MS = 1000;
 const PAGE = 200;
 const RECENT_MAX = 50;
+const LIST_MAX = 50;
 const RATE_PER_MIN = Number(process.env.IARPOL_CLAUDE_RATE_PER_MIN ?? 120);
 const AFTER_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const SID = 'ses_[A-Za-z0-9]{10,64}';
@@ -76,30 +77,6 @@ export function ensureClaudeConfig() {
   console.log(`[claude] configuration créée : ${CLAUDE_FILE} (jeton à transmettre par un canal sûr)`);
 }
 
-/* ── Registre des sessions créées par Claude : seules celles-ci sont accessibles ── */
-
-function readRegistry() {
-  try {
-    return JSON.parse(readFileSync(REGISTRY_FILE, 'utf8'));
-  } catch (err) {
-    if (err.code === 'ENOENT') return {};
-    throw err;
-  }
-}
-
-function writeRegistry(registry) {
-  mkdirSync(STATE_DIR, { recursive: true });
-  const tmp = `${REGISTRY_FILE}.tmp`;
-  writeFileSync(tmp, JSON.stringify(registry, null, 2), { mode: 0o600 });
-  renameSync(tmp, REGISTRY_FILE);
-}
-
-function requireRegistered(id) {
-  const entry = readRegistry()[id];
-  if (!entry) throw httpError(404, 'session inconnue');
-  return entry;
-}
-
 /* ── Journal des appels et limitation de débit (en mémoire, par minute) ── */
 
 const recentCalls = [];
@@ -131,10 +108,6 @@ function audit(req, status, pathname, tool) {
 }
 
 /* ── Erreurs et lecture du corps ── */
-
-function httpError(status, message) {
-  return Object.assign(new Error(message), { status });
-}
 
 async function readJson(req) {
   const chunks = [];
@@ -265,15 +238,15 @@ async function createSession(body, cfg) {
     throw err;
   }
 
-  const registry = readRegistry();
-  registry[id] = {
+  const entry = {
+    origin: 'claude',
     label: sessionLabel,
     model: modelRef ? `${modelRef.providerID}/${modelRef.id}` : null,
     permission: cfg.permission,
     created: new Date().toISOString(),
   };
-  writeRegistry(registry);
-  return { status: 201, body: { id, label: sessionLabel, model: registry[id].model, permission: cfg.permission } };
+  registerSession(id, entry);
+  return { status: 201, body: { id, label: sessionLabel, model: entry.model, permission: cfg.permission } };
 }
 
 async function sendMessage(id, body) {
@@ -290,10 +263,24 @@ async function sendMessage(id, body) {
   return { status: 202, body: { ok: true, after: last.data[0]?.id ?? null } };
 }
 
-function listSessions() {
-  return Object.entries(readRegistry())
+/**
+ * Sessions du registre, les plus récentes d'abord, avec leur statut : `needs` (permission ou
+ * formulaire en attente), `running` (en cours), sinon `idle` (ne tourne plus : terminée, ou en
+ * attente d'un message).
+ */
+async function listSessions() {
+  const entries = Object.entries(registeredSessions())
     .map(([id, entry]) => ({ id, ...entry }))
-    .sort((a, b) => b.created.localeCompare(a.created));
+    .sort((a, b) => b.created.localeCompare(a.created))
+    .slice(0, LIST_MAX);
+  const { body: active } = await ocGet('/api/session/active');
+  return Promise.all(
+    entries.map(async (entry) => {
+      const pending = await pendingOf(entry.id);
+      const status = pending.permissions.length + pending.forms.length > 0 ? 'needs' : active.data?.[entry.id] ? 'running' : 'idle';
+      return { ...entry, status };
+    }),
+  );
 }
 
 async function interrupt(id) {
@@ -414,7 +401,7 @@ const TOOL_IMPL = {
     const waitS = Math.min(Math.max(Number(a.wait) || 0, 0), WAIT_MAX_S);
     return { status: 200, body: { id, ...(await longPoll(id, a.after || null, waitS)) } };
   },
-  list_sessions: async () => ({ status: 200, body: { sessions: listSessions() } }),
+  list_sessions: async () => ({ status: 200, body: { sessions: await listSessions() } }),
   interrupt_session: (a) => interrupt(sid(a)),
   get_pending: async (a) => {
     const id = sid(a);
@@ -504,7 +491,7 @@ async function handle(req, url, cfg) {
 
   if (ROUTES.sessions.test(pathname)) {
     if (method === 'POST') return createSession(await readJson(req), cfg);
-    if (method === 'GET') return { status: 200, body: { sessions: listSessions() } };
+    if (method === 'GET') return { status: 200, body: { sessions: await listSessions() } };
     throw httpError(405, 'méthode non permise');
   }
 

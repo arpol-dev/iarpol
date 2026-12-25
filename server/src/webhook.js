@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { ocGet, ocRequest, webSessionUrl } from './opencode.js';
 import { openPageUrl } from './openpage.js';
+import { registerSession } from './registry.js';
 
 /*
  * Point d'entrée des appelants externes (Odoo) pour lancer une session OpenCode dans IArPol.
@@ -12,6 +13,8 @@ import { openPageUrl } from './openpage.js';
  *   POST /api/webhook/sessions   crée une session et envoie le premier prompt
  *   GET  /api/webhook/models     liste les modèles disponibles (sélection côté appelant)
  * Accès : en-tête `X-Webhook-Token`. Hors VPN : cf. la route publique de nginx (deploy/).
+ * Chaque session créée est inscrite au registre partagé avec l'API Claude (cf. registry.js), pour
+ * être listée et lue depuis claude.ai.
  */
 
 const WEBHOOK_FILE = process.env.IARPOL_WEBHOOK_FILE ?? join(homedir(), '.config/iarpol/webhook.json');
@@ -176,7 +179,13 @@ async function createSession(body, cfg) {
   }
 
   if (typeof idempotencyKey === 'string' && idempotencyKey) rememberIdempotency(idempotencyKey, id);
-  return { name: id, label: sessionLabel, permission: mode, model: modelRef ? `${modelRef.providerID}/${modelRef.id}` : null, url: await webSessionUrl(id), openUrl: openPageUrl(id) };
+  const modelId = modelRef ? `${modelRef.providerID}/${modelRef.id}` : null;
+  try {
+    registerSession(id, { origin: 'webhook', label: sessionLabel, model: modelId, permission: mode, created: new Date().toISOString() });
+  } catch (err) {
+    console.error('[webhook] registre des sessions illisible, session non visible par l\'API Claude :', err.message);
+  }
+  return { name: id, label: sessionLabel, permission: mode, model: modelId, url: await webSessionUrl(id), openUrl: openPageUrl(id) };
 }
 
 async function listModels() {

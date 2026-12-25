@@ -13,6 +13,9 @@ const TOKEN = 'jeton-claude-de-test';
 const WEBHOOK_TOKEN = 'jeton-odoo-de-test';
 const CLAUDE_FILE = join(dir, 'claude.json');
 writeFileSync(CLAUDE_FILE, JSON.stringify({ token: TOKEN, cwd, permission: 'ask' }));
+const WEBHOOK_FILE = join(dir, 'webhook.json');
+writeFileSync(WEBHOOK_FILE, JSON.stringify({ token: WEBHOOK_TOKEN, allowedRoots: [dir], modelAliases: {} }));
+process.env.IARPOL_WEBHOOK_FILE = WEBHOOK_FILE;
 process.env.IARPOL_CLAUDE_FILE = CLAUDE_FILE;
 process.env.IARPOL_STATE_DIR = dir;
 process.env.IARPOL_CLAUDE_REGISTRY = join(dir, 'claude-sessions.json');
@@ -102,8 +105,10 @@ function startMock() {
 before(async () => {
   await startMock();
   const { claudeRoute } = await import('../src/claude.js');
+  const { webhookRoute } = await import('../src/webhook.js');
   iarpolServer = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
+    if (url.pathname.startsWith('/api/webhook/') && (await webhookRoute(req, res, url.pathname))) return;
     if (!(await claudeRoute(req, res, url))) { res.writeHead(404); res.end(); }
   });
   await new Promise((r) => iarpolServer.listen(0, '127.0.0.1', r));
@@ -198,6 +203,41 @@ test('une demande de permission en attente remonte immédiatement comme needs', 
     assert.ok(Date.now() - started < 3000);
   } finally {
     fake.pending.delete(id);
+  }
+});
+
+test('session lancée par le webhook (Odoo) : listée avec son statut, lue et pilotée depuis l’API Claude', async () => {
+  const launched = await fetch(base + '/api/webhook/sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-webhook-token': WEBHOOK_TOKEN },
+    body: JSON.stringify({ cwd, prompt: 'Lancement depuis Odoo', label: 'Tâche Odoo', permission: 'ask' }),
+  });
+  assert.equal(launched.status, 200);
+  const { name } = await launched.json();
+
+  const list = await (await api('/api/claude/sessions')).json();
+  const entry = list.sessions.find((s) => s.id === name);
+  assert.ok(entry);
+  assert.equal(entry.origin, 'webhook');
+  assert.equal(entry.label, 'Tâche Odoo');
+  assert.equal(entry.permission, 'ask');
+  assert.equal(entry.status, 'running');
+
+  const first = await (await api(`/api/claude/sessions/${name}?wait=10`)).json();
+  assert.ok(first.messages.some((m) => m.role === 'assistant' && m.text === 'Reçu : Lancement depuis Odoo'));
+  const idle = (await (await api('/api/claude/sessions')).json()).sessions.find((s) => s.id === name);
+  assert.equal(idle.status, 'idle');
+
+  const sent = await (await api(`/api/claude/sessions/${name}/messages`, { method: 'POST', body: JSON.stringify({ text: 'Suite Odoo' }) })).json();
+  const read = await (await api(`/api/claude/sessions/${name}?after=${sent.after}&wait=10`)).json();
+  assert.ok(read.messages.some((m) => m.text === 'Reçu : Suite Odoo'));
+
+  fake.pending.set(name, [{ id: 'per_odoo' }]);
+  try {
+    const needs = (await (await api('/api/claude/sessions')).json()).sessions.find((s) => s.id === name);
+    assert.equal(needs.status, 'needs');
+  } finally {
+    fake.pending.delete(name);
   }
 });
 

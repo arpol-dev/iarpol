@@ -13,6 +13,8 @@ const TOKEN = 'jeton-de-test';
 const CONFIG = join(dir, 'webhook.json');
 writeFileSync(CONFIG, JSON.stringify({ token: TOKEN, allowedRoots: [dir], modelAliases: { sonnet: 'anthropic/claude-sonnet-5' } }));
 process.env.IARPOL_WEBHOOK_FILE = CONFIG;
+process.env.IARPOL_STATE_DIR = dir;
+process.env.IARPOL_CLAUDE_REGISTRY = join(dir, 'claude-sessions.json');
 
 const fake = { requests: [], sessions: new Map(), counter: 0, models: [] };
 let mockServer;
