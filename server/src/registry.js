@@ -3,9 +3,10 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 /*
- * Registre des sessions lancées par un appelant de confiance : l'API Claude (claude.ai) et le
- * webhook (Odoo). Seules ces sessions sont accessibles par l'API Claude : les sessions ouvertes
- * directement dans OpenCode n'y apparaissent pas.
+ * Métadonnées des sessions lancées par un appelant de confiance : l'API Claude (claude.ai) et le
+ * webhook (Odoo). Ce n'est pas une liste d'autorisation : l'API Claude voit toutes les sessions
+ * d'OpenCode (ouvertes dans la TUI, le bureau, Odoo…) ; le registre sert seulement à retrouver
+ * l'origine, le libellé, le modèle et la permission de celles qu'IArPol a créées.
  * Chaque entrée : { origin: 'claude' | 'webhook', label, model, permission, created }.
  */
 
@@ -42,8 +43,3 @@ export function httpError(status, message) {
   return Object.assign(new Error(message), { status });
 }
 
-export function requireRegistered(id) {
-  const entry = readRegistry()[id];
-  if (!entry) throw httpError(404, 'session inconnue');
-  return entry;
-}

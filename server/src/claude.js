@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { ocGet, ocRequest } from './opencode.js';
-import { httpError, registeredSessions, registerSession, requireRegistered } from './registry.js';
+import { httpError, registeredSessions, registerSession } from './registry.js';
 import { normalize } from './sessions.js';
 import { isValidToken, parseModel, permissionRuleset } from './webhook.js';
 
@@ -14,14 +14,17 @@ import { isValidToken, parseModel, permissionRuleset } from './webhook.js';
  * ou `Authorization: Bearer`.
  *   POST /api/claude/mcp                           serveur MCP (Streamable HTTP, réponses JSON)
  *   POST /api/claude/sessions                      crée une session et envoie le premier message
- *   GET  /api/claude/sessions                      liste les sessions du registre (Claude et webhook Odoo)
+ *   GET  /api/claude/sessions?limit=&search=&include_archived=&include_subagents=
+ *                                                  liste les sessions ouvertes d'OpenCode, quelle que soit leur origine
  *   GET  /api/claude/sessions/{id}?after=&wait=    statut et réponses après `after` (long-poll)
  *   POST /api/claude/sessions/{id}/messages        envoie un message suivant
  *   POST /api/claude/sessions/{id}/interrupt       interrompt le tour en cours
  *   GET  /api/claude/sessions/{id}/pending         permissions et formulaires en attente
  *   POST /api/claude/sessions/{id}/permissions/{req}/reply   répond à une permission
  *   POST /api/claude/sessions/{id}/forms/{form}/reply        répond à un formulaire
- * La permission et le dossier des sessions viennent de la configuration, jamais de la requête.
+ * La permission et le dossier des sessions créées viennent de la configuration, jamais de la requête.
+ * Toute session existante d'OpenCode est lisible et pilotable (TUI, bureau, Odoo, claude.ai) ; le
+ * registre (registry.js) n'apporte que l'origine et le libellé des sessions créées par IArPol.
  */
 
 const CLAUDE_FILE = process.env.IARPOL_CLAUDE_FILE ?? join(homedir(), '.config/iarpol/claude.json');
@@ -36,7 +39,11 @@ const WAIT_MAX_S = 60;
 const POLL_STEP_MS = 1000;
 const PAGE = 200;
 const RECENT_MAX = 50;
-const LIST_MAX = 50;
+const LIST_DEFAULT = 50;
+const LIST_CAP = 200;
+const LIST_PAGE = 100;
+const LIST_PAGES_MAX = 10;
+const SEARCH_MAX = 100;
 const RATE_PER_MIN = Number(process.env.IARPOL_CLAUDE_RATE_PER_MIN ?? 120);
 const AFTER_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const SID = 'ses_[A-Za-z0-9]{10,64}';
@@ -124,6 +131,33 @@ async function readJson(req) {
   }
 }
 
+/* ── Accès aux sessions ── */
+
+/**
+ * Session d'OpenCode, qu'elle ait été créée par IArPol, par Odoo ou ouverte ailleurs (TUI, bureau).
+ * 404 si elle n'existe pas. Renvoie son `Session.Info`.
+ */
+async function requireSession(id) {
+  try {
+    return (await ocGet(`/api/session/${id}`)).body.data;
+  } catch (err) {
+    if (err.upstream === 404) throw httpError(404, 'session inconnue');
+    throw err;
+  }
+}
+
+/**
+ * Statut d'une session : `needs` (permission ou formulaire en attente), `running`, `failed` ou
+ * `interrupted` (issue du dernier tour, persistante jusqu'à la relance), sinon `idle`.
+ */
+function statusOf(id, info, active, pending) {
+  if (pending.permissions.length + pending.forms.length > 0) return 'needs';
+  if (active?.[id]) return 'running';
+  if (info.outcome === 'failed') return 'failed';
+  if (info.outcome === 'interrupted') return 'interrupted';
+  return 'idle';
+}
+
 /* ── Lecture de l'état d'une session ── */
 
 /**
@@ -139,14 +173,8 @@ async function readState(id) {
     ocGet(`/api/session/${id}/message?order=desc&limit=${PAGE}`),
     pendingOf(id),
   ]);
-  const outcome = info.data.outcome;
-  let status = 'idle';
-  if (pending.permissions.length + pending.forms.length > 0) status = 'needs';
-  else if (active.data?.[id]) status = 'running';
-  else if (outcome === 'failed') status = 'failed';
-  else if (outcome === 'interrupted') status = 'interrupted';
   return {
-    status,
+    status: statusOf(id, info.data, active.data, pending),
     archived: Boolean(info.data.time?.archived),
     raw: page.data.map(normalize).reverse(),
     truncated: page.data.length === PAGE,
@@ -250,47 +278,103 @@ async function createSession(body, cfg) {
 }
 
 async function sendMessage(id, body) {
-  requireRegistered(id);
+  const info = await requireSession(id);
   const { text } = body;
   if (typeof text !== 'string' || !text.trim() || text.length > PROMPT_MAX) {
     throw httpError(400, `texte vide ou trop long (${PROMPT_MAX} caractères au plus)`);
   }
-  const { body: info } = await ocGet(`/api/session/${id}`);
-  if (info.data.time?.archived) throw httpError(409, 'session clôturée');
+  if (info.time?.archived) throw httpError(409, 'session clôturée');
   // Dernier message avant l'envoi : `after` de la lecture qui suivra, pour ne recevoir que la réponse.
   const { body: last } = await ocGet(`/api/session/${id}/message?order=desc&limit=1`);
   await ocRequest('POST', `/api/session/${id}/prompt`, { text });
   return { status: 202, body: { ok: true, after: last.data[0]?.id ?? null } };
 }
 
+const isTrue = (v) => v === true || v === 'true' || v === '1';
+
+/** Options de `list_sessions`, identiques en REST (chaînes de la requête) et en MCP (arguments de l'outil). */
+function listOptions({ limit, search, include_archived: archived, include_subagents: subagents } = {}) {
+  const n = Math.floor(Number(limit));
+  return {
+    limit: limit == null || limit === '' || !Number.isFinite(n) ? LIST_DEFAULT : Math.min(Math.max(n, 1), LIST_CAP),
+    search: typeof search === 'string' ? search.trim().slice(0, SEARCH_MAX) : '',
+    includeArchived: isTrue(archived),
+    includeSubagents: isTrue(subagents),
+  };
+}
+
+/** Sessions d'OpenCode, la plus récemment active d'abord, en suivant les pages jusqu'à `limit`. */
+async function fetchSessions({ limit, search, includeArchived, includeSubagents }) {
+  const found = [];
+  let query = new URLSearchParams({ limit: String(Math.min(limit, LIST_PAGE)), order: 'desc' });
+  if (!includeArchived) query.set('archived', 'false');
+  if (!includeSubagents) query.set('parentID', 'null');
+  if (search) query.set('search', search);
+  for (let page = 0; page < LIST_PAGES_MAX && found.length < limit; page++) {
+    const { body } = await ocGet(`/api/session?${query}`);
+    if (!body.data.length) break;
+    found.push(...body.data);
+    // `cursor.next` est toujours présent : la fin se reconnaît à une page vide. Le curseur porte déjà les filtres.
+    const next = body.cursor?.next;
+    if (!next) break;
+    query = new URLSearchParams({ cursor: next, limit: String(Math.min(limit - found.length, LIST_PAGE)) });
+  }
+  return found.slice(0, limit);
+}
+
+/** `fn` sur chaque élément, `width` appels simultanés au plus (chaque session coûte 2 requêtes à OpenCode). */
+async function mapLimited(items, width, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(width, items.length) }, worker));
+  return out;
+}
+
+const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
+
 /**
- * Sessions du registre, les plus récentes d'abord, avec leur statut : `needs` (permission ou
- * formulaire en attente), `running` (en cours), sinon `idle` (ne tourne plus : terminée, ou en
- * attente d'un message).
+ * Sessions ouvertes d'OpenCode, la plus récemment active d'abord, avec leur statut (cf. `statusOf`).
+ * `origin` : `claude` (créée par claude.ai), `webhook` (lancée depuis Odoo), sinon `opencode`
+ * (ouverte directement dans OpenCode ou lancée avant l'inscription au registre). Les sessions
+ * archivées et les sous-agents n'y figurent que sur demande.
  */
-async function listSessions() {
-  const entries = Object.entries(registeredSessions())
-    .map(([id, entry]) => ({ id, ...entry }))
-    .sort((a, b) => b.created.localeCompare(a.created))
-    .slice(0, LIST_MAX);
-  const { body: active } = await ocGet('/api/session/active');
-  return Promise.all(
-    entries.map(async (entry) => {
-      const pending = await pendingOf(entry.id);
-      const status = pending.permissions.length + pending.forms.length > 0 ? 'needs' : active.data?.[entry.id] ? 'running' : 'idle';
-      return { ...entry, status };
-    }),
-  );
+async function listSessions(options) {
+  const [infos, { body: active }] = await Promise.all([fetchSessions(options), ocGet('/api/session/active')]);
+  const registry = registeredSessions();
+  return mapLimited(infos, 8, async (info) => {
+    const pending = await pendingOf(info.id);
+    const meta = registry[info.id];
+    return {
+      id: info.id,
+      title: info.title ?? null,
+      origin: meta ? (meta.origin ?? 'claude') : 'opencode',
+      label: meta?.label ?? null,
+      model: meta?.model ?? null,
+      permission: meta?.permission ?? null,
+      directory: info.location?.directory ?? null,
+      parentID: info.parentID ?? null,
+      archived: Boolean(info.time?.archived),
+      status: statusOf(info.id, info, active.data, pending),
+      created: iso(info.time?.created),
+      updated: iso(info.time?.updated),
+    };
+  });
 }
 
 async function interrupt(id) {
-  requireRegistered(id);
+  await requireSession(id);
   await ocRequest('POST', `/api/session/${id}/interrupt`);
   return { status: 200, body: { ok: true } };
 }
 
 async function replyPermission(id, requestId, body) {
-  requireRegistered(id);
+  await requireSession(id);
   if (!DECISIONS.has(body.decision)) throw httpError(400, 'decision invalide (once, always ou reject)');
   const message = typeof body.message === 'string' ? body.message.slice(0, 2000) : null;
   await ocRequest('POST', `/api/session/${id}/permission/${requestId}/reply`, { decision: body.decision, message });
@@ -298,7 +382,7 @@ async function replyPermission(id, requestId, body) {
 }
 
 async function replyForm(id, formId, body) {
-  requireRegistered(id);
+  await requireSession(id);
   if (!body.answer || typeof body.answer !== 'object' || Array.isArray(body.answer)) {
     throw httpError(400, 'answer doit être un objet { clé: valeur }');
   }
@@ -308,7 +392,7 @@ async function replyForm(id, formId, body) {
 
 /* ── Serveur MCP (Streamable HTTP, réponses JSON) ── */
 
-const SESSION_PROPERTY = { session_id: { type: 'string', description: 'Identifiant ses_… renvoyé par create_session' } };
+const SESSION_PROPERTY = { session_id: { type: 'string', description: 'Identifiant ses_… renvoyé par create_session ou list_sessions' } };
 
 const TOOLS = [
   {
@@ -326,7 +410,7 @@ const TOOLS = [
   },
   {
     name: 'send_message',
-    description: 'Envoie un message suivant dans une session existante. Renvoie `after` : à passer à read_session pour ne lire que la réponse.',
+    description: 'Envoie un message suivant dans une session existante (quelle que soit son origine). Si la session travaille déjà, le message est mis en file. Renvoie `after` : à passer à read_session pour ne lire que la réponse.',
     inputSchema: { type: 'object', properties: { ...SESSION_PROPERTY, text: { type: 'string' } }, required: ['session_id', 'text'] },
   },
   {
@@ -344,8 +428,19 @@ const TOOLS = [
   },
   {
     name: 'list_sessions',
-    description: 'Liste les sessions créées par cet orchestrateur.',
-    inputSchema: { type: 'object', properties: {} },
+    description:
+      'Liste les sessions ouvertes sur ArPol-Brain, la plus récemment active d\'abord, quelle que soit leur origine : origin `claude` (créée ici), `webhook` (lancée depuis Odoo) ou `opencode` (ouverte directement dans OpenCode). ' +
+      'Chaque session a un `title`, un `directory` et un `status` : needs (attend une réponse : get_pending), running (en cours), failed ou interrupted (issue du dernier tour), idle (au repos). ' +
+      'Pour retrouver une session par son nom, passer `search` (extrait du titre).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        search: { type: 'string', description: 'Extrait du titre, sans tenir compte de la casse' },
+        limit: { type: 'integer', minimum: 1, maximum: LIST_CAP, description: `Nombre maximal de sessions (${LIST_DEFAULT} par défaut)` },
+        include_archived: { type: 'boolean', description: 'Inclure les sessions archivées (lisibles, mais plus pilotables)' },
+        include_subagents: { type: 'boolean', description: 'Inclure les sous-sessions des sous-agents' },
+      },
+    },
   },
   {
     name: 'interrupt_session',
@@ -397,15 +492,15 @@ const TOOL_IMPL = {
   send_message: (a) => sendMessage(sid(a), { text: a.text }),
   read_session: async (a) => {
     const id = sid(a);
-    requireRegistered(id);
+    await requireSession(id);
     const waitS = Math.min(Math.max(Number(a.wait) || 0, 0), WAIT_MAX_S);
     return { status: 200, body: { id, ...(await longPoll(id, a.after || null, waitS)) } };
   },
-  list_sessions: async () => ({ status: 200, body: { sessions: await listSessions() } }),
+  list_sessions: async (a) => ({ status: 200, body: { sessions: await listSessions(listOptions(a)) } }),
   interrupt_session: (a) => interrupt(sid(a)),
   get_pending: async (a) => {
     const id = sid(a);
-    requireRegistered(id);
+    await requireSession(id);
     return { status: 200, body: { id, ...(await pendingOf(id)) } };
   },
   reply_permission: (a) => replyPermission(sid(a), str(a.request_id, 'request_id'), a),
@@ -433,7 +528,7 @@ async function mcpMessage(msg, cfg) {
         capabilities: { tools: {} },
         serverInfo: { name: 'iarpol', version: '1.0.0' },
         instructions:
-          'Pont vers les agents IArPol d\'Armand. Ouvrir : create_session. Lire la réponse : read_session avec wait=50, puis repasser cursor comme after. ' +
+          'Pont vers les agents IArPol d\'Armand. Retrouver une session existante (ouverte dans OpenCode, lancée depuis Odoo ou ici) : list_sessions, avec search pour filtrer par titre. Ouvrir : create_session. Lire la réponse : read_session avec wait=50, puis repasser cursor comme after. ' +
           'Si status vaut needs : get_pending, puis reply_permission ou reply_form uniquement sur l\'ordre d\'Armand.',
       });
     case 'ping':
@@ -491,7 +586,7 @@ async function handle(req, url, cfg) {
 
   if (ROUTES.sessions.test(pathname)) {
     if (method === 'POST') return createSession(await readJson(req), cfg);
-    if (method === 'GET') return { status: 200, body: { sessions: await listSessions() } };
+    if (method === 'GET') return { status: 200, body: { sessions: await listSessions(listOptions(Object.fromEntries(searchParams))) } };
     throw httpError(405, 'méthode non permise');
   }
 
@@ -512,7 +607,7 @@ async function handle(req, url, cfg) {
     const [, id, verb] = action;
     if (verb === 'pending') {
       if (method !== 'GET') throw httpError(405, 'méthode non permise');
-      requireRegistered(id);
+      await requireSession(id);
       return { status: 200, body: { id, ...(await pendingOf(id)) } };
     }
     if (method !== 'POST') throw httpError(405, 'méthode non permise');
@@ -524,7 +619,7 @@ async function handle(req, url, cfg) {
   if (one) {
     if (method !== 'GET') throw httpError(405, 'méthode non permise');
     const id = one[1];
-    requireRegistered(id);
+    await requireSession(id);
     const after = searchParams.get('after') || null;
     if (after && !AFTER_RE.test(after)) throw httpError(400, 'after invalide');
     const waitS = Math.min(Math.max(Number(searchParams.get('wait')) || 0, 0), WAIT_MAX_S);

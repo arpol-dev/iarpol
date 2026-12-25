@@ -21,7 +21,8 @@ process.env.IARPOL_STATE_DIR = dir;
 process.env.IARPOL_CLAUDE_REGISTRY = join(dir, 'claude-sessions.json');
 process.env.IARPOL_CLAUDE_RATE_PER_MIN = '100000';
 
-const fake = { sessions: new Map(), active: new Set(), pending: new Map(), messages: new Map(), requests: [], replies: [], n: 0 };
+const fake = { sessions: new Map(), active: new Set(), pending: new Map(), messages: new Map(), requests: [], replies: [], listCalls: [], pageSize: 100, n: 0 };
+const view = (s) => ({ ...s, time: { ...s.time, archived: s.archived ? 1 : undefined } });
 let rpcId = 0;
 const rpc = (method, params) => ({ jsonrpc: '2.0', id: ++rpcId, method, params });
 const call = (name, args) => rpc('tools/call', { name, arguments: args });
@@ -74,12 +75,29 @@ function startMock() {
       if (req.method === 'GET' && url.pathname === '/api/session/active') {
         return send(200, { data: Object.fromEntries([...fake.active].map((id) => [id, { type: 'running' }])) });
       }
+      if (req.method === 'GET' && url.pathname === '/api/session') {
+        // Comme OpenCode : le curseur porte les filtres, les autres filtres de la page suivante sont ignorés.
+        const q = url.searchParams;
+        const carried = q.has('cursor')
+          ? JSON.parse(Buffer.from(q.get('cursor'), 'base64url').toString())
+          : { offset: 0, archived: q.get('archived'), parentID: q.get('parentID'), search: q.get('search')?.toLowerCase() };
+        const limit = Math.min(Number(q.get('limit') ?? 50), fake.pageSize);
+        const all = [...fake.sessions.values()]
+          .filter((s) => (carried.archived === 'false' ? !s.archived : carried.archived === 'true' ? s.archived : true))
+          .filter((s) => carried.parentID !== 'null' || !s.parentID)
+          .filter((s) => !carried.search || (s.title ?? '').toLowerCase().includes(carried.search))
+          .sort((a, b) => b.time.updated - a.time.updated);
+        const page = all.slice(carried.offset, carried.offset + limit);
+        fake.listCalls.push(req.url);
+        const next = Buffer.from(JSON.stringify({ ...carried, offset: carried.offset + page.length })).toString('base64url');
+        return send(200, { data: page.map(view), cursor: { next } });
+      }
       const m = url.pathname.match(/^\/api\/session\/(ses_[A-Za-z0-9]+)(\/[a-z]+)?$/);
       if (!m) return send(404, { error: 'inconnu' });
       const [, id, sub] = m;
       const s = fake.sessions.get(id);
       if (!s) return send(404, {});
-      if (!sub && req.method === 'GET') return send(200, { data: { ...s, time: { ...s.time, archived: s.archived ? 1 : undefined } } });
+      if (!sub && req.method === 'GET') return send(200, { data: view(s) });
       if (!sub && req.method === 'DELETE') { fake.sessions.delete(id); return send(204); }
       if (sub === '/message' && req.method === 'GET') return send(200, { data: [...fake.messages.get(id)].reverse(), cursor: {} });
       if (sub === '/permission' && req.method === 'GET') return send(200, { data: fake.pending.get(id) ?? [] });
@@ -345,4 +363,118 @@ test('paramètres invalides : after et texte', async () => {
   const { id } = await (await create()).json();
   assert.equal((await api(`/api/claude/sessions/${id}?after=../../etc`)).status, 400);
   assert.equal((await api(`/api/claude/sessions/${id}/messages`, { method: 'POST', body: JSON.stringify({ text: '  ' }) })).status, 400);
+});
+
+/* ── Sessions ouvertes hors connecteur (OpenCode, TUI, autres interfaces) ── */
+
+function addExternal(id, title, extra = {}) {
+  const t = Date.now() - 1_000_000;
+  fake.sessions.set(id, { id, title, location: { directory: '/home/test' }, permissions: [], outcome: 'succeeded', time: { created: t, updated: t }, archived: false, ...extra });
+  fake.messages.set(id, [
+    { id: nid('msg'), type: 'user', text: 'Question initiale', time: { created: t }, files: [] },
+    { id: nid('msg'), type: 'assistant', content: [{ type: 'text', text: 'Réponse initiale' }], time: { created: t, completed: t }, agent: 'build', model: { id: 'claude-haiku-5-5' } },
+    { id: nid('msg'), type: 'idle', outcome: 'succeeded', time: { created: t } },
+  ]);
+}
+
+const listOf = async (query = '') => (await (await api(`/api/claude/sessions${query}`)).json()).sessions;
+
+test('session ouverte hors connecteur : listée (origin opencode), lue, pilotée', async () => {
+  addExternal('ses_externe000001', 'Droits MCP par utilisateur (relance)');
+  const entry = (await listOf()).find((s) => s.id === 'ses_externe000001');
+  assert.ok(entry, 'absente de list_sessions');
+  assert.equal(entry.origin, 'opencode');
+  assert.equal(entry.title, 'Droits MCP par utilisateur (relance)');
+  assert.equal(entry.directory, '/home/test');
+  assert.equal(entry.status, 'idle');
+  assert.equal(entry.archived, false);
+  assert.match(entry.updated, /^\d{4}-\d\d-\d\dT/);
+
+  const read = await (await api('/api/claude/sessions/ses_externe000001')).json();
+  assert.ok(read.messages.some((m) => m.role === 'assistant' && m.text === 'Réponse initiale'));
+
+  const sent = await api('/api/claude/sessions/ses_externe000001/messages', { method: 'POST', body: JSON.stringify({ text: 'Relance' }) });
+  assert.equal(sent.status, 202);
+  const { after } = await sent.json();
+  const answer = await (await api(`/api/claude/sessions/ses_externe000001?after=${after}&wait=10`)).json();
+  assert.ok(answer.messages.some((m) => m.text === 'Reçu : Relance'));
+
+  assert.equal((await api('/api/claude/sessions/ses_externe000001/pending')).status, 200);
+  assert.equal((await api('/api/claude/sessions/ses_externe000001/interrupt', { method: 'POST' })).status, 200);
+});
+
+test('session externe : même outils MCP, et une session inexistante reste refusée', async () => {
+  addExternal('ses_externe000002', 'Session MCP externe');
+  const found = toolResult(await (await mcpCall(call('list_sessions', {}))).json()).sessions;
+  assert.ok(found.some((s) => s.id === 'ses_externe000002' && s.origin === 'opencode'));
+  const read = toolResult(await (await mcpCall(call('read_session', { session_id: 'ses_externe000002' }))).json());
+  assert.ok(read.messages.length >= 2);
+  toolResult(await (await mcpCall(call('send_message', { session_id: 'ses_externe000002', text: 'Bonjour' }))).json());
+  assert.equal((await (await mcpCall(call('read_session', { session_id: 'ses_inexistant99' }))).json()).result.isError, true);
+});
+
+test('archivées et sous-agents exclus par défaut, inclus à la demande ; archivée en lecture seule', async () => {
+  addExternal('ses_archivee00001', 'Vieille session', { archived: true });
+  addExternal('ses_sousagent0001', 'Sous-agent', { parentID: 'ses_externe000001' });
+  const base = await listOf();
+  assert.ok(!base.some((s) => s.id === 'ses_archivee00001'));
+  assert.ok(!base.some((s) => s.id === 'ses_sousagent0001'));
+  const withArchived = await listOf('?include_archived=true');
+  const archived = withArchived.find((s) => s.id === 'ses_archivee00001');
+  assert.equal(archived.archived, true);
+  const withSub = await listOf('?include_subagents=true');
+  assert.equal(withSub.find((s) => s.id === 'ses_sousagent0001').parentID, 'ses_externe000001');
+  const viaMcp = toolResult(await (await mcpCall(call('list_sessions', { include_archived: true }))).json()).sessions;
+  assert.ok(viaMcp.some((s) => s.id === 'ses_archivee00001'));
+
+  assert.equal((await api('/api/claude/sessions/ses_archivee00001')).status, 200);
+  assert.equal((await api('/api/claude/sessions/ses_archivee00001/messages', { method: 'POST', body: JSON.stringify({ text: 'Non' }) })).status, 409);
+});
+
+test('statuts des sessions listées : running, needs, failed, interrupted, idle', async () => {
+  addExternal('ses_statut0000001', 'En cours');
+  addExternal('ses_statut0000002', 'Attend', {});
+  addExternal('ses_statut0000003', 'Échec', { outcome: 'failed' });
+  addExternal('ses_statut0000004', 'Interrompue', { outcome: 'interrupted' });
+  fake.active.add('ses_statut0000001');
+  fake.pending.set('ses_statut0000002', [{ id: 'per_x' }]);
+  try {
+    const byId = Object.fromEntries((await listOf()).map((s) => [s.id, s.status]));
+    assert.equal(byId.ses_statut0000001, 'running');
+    assert.equal(byId.ses_statut0000002, 'needs');
+    assert.equal(byId.ses_statut0000003, 'failed');
+    assert.equal(byId.ses_statut0000004, 'interrupted');
+    assert.equal(byId.ses_externe000001, 'idle');
+  } finally {
+    fake.active.delete('ses_statut0000001');
+    fake.pending.delete('ses_statut0000002');
+  }
+});
+
+test('list_sessions : search sur le titre, limit et pagination vers OpenCode', async () => {
+  const found = await listOf('?search=droits%20mcp');
+  assert.deepEqual(found.map((s) => s.id), ['ses_externe000001']);
+
+  fake.pageSize = 2;
+  fake.listCalls.length = 0;
+  try {
+    const five = await listOf('?limit=5');
+    assert.equal(five.length, 5);
+    assert.ok(fake.listCalls.length >= 3, 'plusieurs pages attendues');
+    const updated = five.map((s) => s.updated);
+    assert.deepEqual(updated, [...updated].sort().reverse());
+    assert.equal(new Set(five.map((s) => s.id)).size, 5);
+    assert.equal((await listOf('?limit=0')).length, 1);
+    assert.equal((await listOf('?limit=100000')).length <= 200, true);
+  } finally {
+    fake.pageSize = 100;
+  }
+});
+
+test('sessions enregistrées : origine et libellé du registre conservés dans la liste', async () => {
+  const { id } = await (await create({ label: 'Registre' })).json();
+  const entry = (await listOf()).find((s) => s.id === id);
+  assert.equal(entry.origin, 'claude');
+  assert.equal(entry.label, 'Registre');
+  assert.equal(entry.permission, 'ask');
 });
