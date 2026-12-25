@@ -35,6 +35,14 @@ export function registerSession(id, entry) {
   writeRegistry(registry);
 }
 
+/** Retire une session supprimée du registre (sans effet si elle n'y figure pas). */
+export function unregisterSession(id) {
+  const registry = readRegistry();
+  if (!(id in registry)) return;
+  delete registry[id];
+  writeRegistry(registry);
+}
+
 export function registeredSessions() {
   return readRegistry();
 }

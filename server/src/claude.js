@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { ocGet, ocRequest } from './opencode.js';
-import { httpError, registeredSessions, registerSession } from './registry.js';
+import { httpError, registeredSessions, registerSession, unregisterSession } from './registry.js';
 import { normalize } from './sessions.js';
 import { isValidToken, parseModel, permissionRuleset } from './webhook.js';
 
@@ -23,6 +23,9 @@ import { isValidToken, parseModel, permissionRuleset } from './webhook.js';
  *   POST /api/claude/sessions/{id}/permissions/{req}/reply   répond à une permission
  *   POST /api/claude/sessions/{id}/forms/{form}/reply        répond à un formulaire
  * La permission et le dossier des sessions créées viennent de la configuration, jamais de la requête.
+ * Rangement (MCP seulement, volontairement absent du REST) : archive_session (réversible) et
+ * delete_session (définitif, `confirm: true`), une session précise à la fois, jamais une session qui
+ * tourne ou attend une réponse (ni dont un sous-agent tourne ou attend : la suppression emporte les filles).
  * Toute session existante d'OpenCode est lisible et pilotable (TUI, bureau, Odoo, claude.ai) ; le
  * registre (registry.js) n'apporte que l'origine et le libellé des sessions créées par IArPol.
  */
@@ -43,6 +46,7 @@ const LIST_DEFAULT = 50;
 const LIST_CAP = 200;
 const LIST_PAGE = 100;
 const LIST_PAGES_MAX = 10;
+const DESCENDANTS_MAX = 50;
 const SEARCH_MAX = 100;
 const RATE_PER_MIN = Number(process.env.IARPOL_CLAUDE_RATE_PER_MIN ?? 120);
 const AFTER_RE = /^[A-Za-z0-9_-]{1,80}$/;
@@ -96,14 +100,15 @@ function rateLimited() {
   return false;
 }
 
-/** Une ligne par appel : horodatage, IP, méthode, route, outil MCP éventuel et statut. Ni corps ni jeton. */
-function audit(req, status, pathname, tool) {
+/** Une ligne par appel : horodatage, IP, méthode, route, outil MCP éventuel, session visée (`target`, `title`) pour un rangement, et statut. Ni corps ni jeton. */
+function audit(req, status, pathname, tool, target) {
   const line = {
     at: new Date().toISOString(),
     ip: req.headers['x-real-ip'] ?? req.socket.remoteAddress,
     method: req.method,
     path: pathname,
     ...(tool ? { tool } : {}),
+    ...(target ?? {}),
     status,
   };
   try {
@@ -367,6 +372,62 @@ async function listSessions(options) {
   });
 }
 
+/** Libellé du refus d'une session occupée, ou `null` si elle peut être rangée. */
+function busyReason(status, own) {
+  if (status === 'running') return own ? 'session en cours de travail : l\'interrompre d\'abord, ou attendre la fin du tour' : 'un sous-agent de cette session est en cours de travail';
+  if (status === 'needs') return own ? 'session en attente d\'une réponse (permission ou formulaire) : y répondre d\'abord' : 'un sous-agent de cette session attend une réponse (permission ou formulaire)';
+  return null;
+}
+
+/** Sous-sessions (sous-agents) d'une session, sur plusieurs niveaux, bornées par `DESCENDANTS_MAX`. */
+async function descendantsOf(id) {
+  const found = [];
+  const queue = [id];
+  while (queue.length && found.length < DESCENDANTS_MAX) {
+    const parent = queue.shift();
+    const { body } = await ocGet(`/api/session?parentID=${parent}&limit=${LIST_PAGE}`);
+    for (const child of body.data) {
+      found.push(child.id);
+      queue.push(child.id);
+    }
+  }
+  return found;
+}
+
+/**
+ * Garde-fou commun à l'archivage et à la suppression : refuse (409) une session, ou une de ses
+ * sous-sessions, qui tourne ou attend une réponse. Renvoie son `Session.Info`.
+ */
+async function requireRestingSession(id) {
+  const info = await requireSession(id);
+  const [{ body: active }, ...pendings] = await Promise.all([ocGet('/api/session/active'), pendingOf(id)]);
+  const own = busyReason(statusOf(id, info, active.data, pendings[0]), true);
+  if (own) throw httpError(409, own);
+  for (const childId of await descendantsOf(id)) {
+    const reason = busyReason(statusOf(childId, {}, active.data, await pendingOf(childId)), false);
+    if (reason) throw httpError(409, reason);
+  }
+  return info;
+}
+
+/** Archive une session au repos (réversible : historique conservé, restaurable depuis OpenCode). */
+async function archiveSession(id) {
+  const info = await requireRestingSession(id);
+  if (!info.time?.archived) await ocRequest('PATCH', `/api/session/${id}`, { archived: true });
+  const title = info.title ?? null;
+  return { status: 200, body: { id, title, archived: true }, target: { target: id, title } };
+}
+
+/** Supprime définitivement une session au repos, et ses sous-sessions. `confirm` doit valoir exactement `true`. */
+async function deleteSession(id, confirm) {
+  if (confirm !== true) throw httpError(400, 'confirm: true requis : suppression définitive, seulement sur l\'ordre exprès d\'Armand pour cette session');
+  const info = await requireRestingSession(id);
+  await ocRequest('DELETE', `/api/session/${id}`);
+  unregisterSession(id);
+  const title = info.title ?? null;
+  return { status: 200, body: { id, title, deleted: true }, target: { target: id, title } };
+}
+
 async function interrupt(id) {
   await requireSession(id);
   await ocRequest('POST', `/api/session/${id}/interrupt`);
@@ -448,6 +509,25 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: SESSION_PROPERTY, required: ['session_id'] },
   },
   {
+    name: 'archive_session',
+    description:
+      'Archive une session terminée pour qu\'elle disparaisse de list_sessions (réversible : l\'historique est conservé et la session reste lisible avec include_archived). ' +
+      'Refusée si la session, ou un de ses sous-agents, tourne (running) ou attend une réponse (needs). Une session précise à la fois, jamais en masse. Renvoie son titre pour contrôle.',
+    inputSchema: { type: 'object', properties: SESSION_PROPERTY, required: ['session_id'] },
+  },
+  {
+    name: 'delete_session',
+    description:
+      'SUPPRIME DÉFINITIVEMENT une session et ses sous-sessions : historique perdu, aucune récupération possible (pour ranger sans perdre, utiliser archive_session). ' +
+      'À n\'utiliser que sur l\'ordre exprès d\'Armand pour une session précise, identifiée par son titre lu avec list_sessions : jamais de sa propre initiative, jamais pour « nettoyer » plusieurs sessions d\'un coup, jamais en bouclant sur une liste. ' +
+      'Une seule session par appel ; confirm doit valoir true. Refusée si la session, ou un de ses sous-agents, tourne (running) ou attend une réponse (needs). Renvoie le titre de la session supprimée : le relire à Armand.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...SESSION_PROPERTY, confirm: { type: 'boolean', description: 'Doit valoir true : confirmation explicite d\'Armand pour cette session' } },
+      required: ['session_id', 'confirm'],
+    },
+  },
+  {
     name: 'get_pending',
     description: 'Liste les permissions (action, ressources) et formulaires (champs) qui attendent une réponse dans une session.',
     inputSchema: { type: 'object', properties: SESSION_PROPERTY, required: ['session_id'] },
@@ -498,6 +578,8 @@ const TOOL_IMPL = {
   },
   list_sessions: async (a) => ({ status: 200, body: { sessions: await listSessions(listOptions(a)) } }),
   interrupt_session: (a) => interrupt(sid(a)),
+  archive_session: (a) => archiveSession(sid(a)),
+  delete_session: (a) => deleteSession(sid(a), a.confirm),
   get_pending: async (a) => {
     const id = sid(a);
     await requireSession(id);
@@ -513,7 +595,7 @@ const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, me
 async function callTool(name, args) {
   try {
     const out = await TOOL_IMPL[name](args, args.__cfg);
-    return { content: [{ type: 'text', text: JSON.stringify(out.body) }] };
+    return { content: [{ type: 'text', text: JSON.stringify(out.body) }], __target: out.target };
   } catch (err) {
     return { isError: true, content: [{ type: 'text', text: userMessage(err) }] };
   }
@@ -529,7 +611,8 @@ async function mcpMessage(msg, cfg) {
         serverInfo: { name: 'iarpol', version: '1.0.0' },
         instructions:
           'Pont vers les agents IArPol d\'Armand. Retrouver une session existante (ouverte dans OpenCode, lancée depuis Odoo ou ici) : list_sessions, avec search pour filtrer par titre. Ouvrir : create_session. Lire la réponse : read_session avec wait=50, puis repasser cursor comme after. ' +
-          'Si status vaut needs : get_pending, puis reply_permission ou reply_form uniquement sur l\'ordre d\'Armand.',
+          'Si status vaut needs : get_pending, puis reply_permission ou reply_form uniquement sur l\'ordre d\'Armand. ' +
+          'Ranger : archive_session (réversible) ; delete_session est définitif, une session précise à la fois, uniquement sur l\'ordre exprès d\'Armand.',
       });
     case 'ping':
       return rpcResult(id, {});
@@ -539,8 +622,8 @@ async function mcpMessage(msg, cfg) {
       const name = msg.params?.name;
       if (!TOOL_IMPL[name]) return rpcError(id, -32602, `outil inconnu : ${name}`);
       const args = { ...(msg.params?.arguments ?? {}), __cfg: cfg };
-      const result = await callTool(name, args);
-      return { ...rpcResult(id, result), __tool: name };
+      const { __target, ...result } = await callTool(name, args);
+      return { ...rpcResult(id, result), __tool: name, __target };
     }
     default:
       return rpcError(id, -32601, `méthode inconnue : ${msg.method}`);
@@ -561,8 +644,9 @@ async function mcp(body, cfg) {
   }
   if (!replies.length) return { status: 202, body: null };
   const tools = replies.map((r) => r.__tool).filter(Boolean);
-  const clean = replies.map(({ __tool, ...r }) => r);
-  return { status: 200, body: batch ? clean : clean[0], tools };
+  const target = replies.map((r) => r.__target).find(Boolean);
+  const clean = replies.map(({ __tool, __target, ...r }) => r);
+  return { status: 200, body: batch ? clean : clean[0], tools, target };
 }
 
 /* ── Routage ── */
@@ -665,6 +749,6 @@ export async function claudeRoute(req, res, url) {
     res.writeHead(out.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify(out.body));
   }
-  audit(req, out.status, pathname, tool);
+  audit(req, out.status, pathname, tool, out.target);
   return true;
 }

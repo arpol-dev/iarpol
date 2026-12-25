@@ -84,7 +84,7 @@ function startMock() {
         const limit = Math.min(Number(q.get('limit') ?? 50), fake.pageSize);
         const all = [...fake.sessions.values()]
           .filter((s) => (carried.archived === 'false' ? !s.archived : carried.archived === 'true' ? s.archived : true))
-          .filter((s) => carried.parentID !== 'null' || !s.parentID)
+          .filter((s) => (carried.parentID === 'null' ? !s.parentID : carried.parentID ? s.parentID === carried.parentID : true))
           .filter((s) => !carried.search || (s.title ?? '').toLowerCase().includes(carried.search))
           .sort((a, b) => b.time.updated - a.time.updated);
         const page = all.slice(carried.offset, carried.offset + limit);
@@ -98,7 +98,14 @@ function startMock() {
       const s = fake.sessions.get(id);
       if (!s) return send(404, {});
       if (!sub && req.method === 'GET') return send(200, { data: view(s) });
-      if (!sub && req.method === 'DELETE') { fake.sessions.delete(id); return send(204); }
+      if (!sub && req.method === 'PATCH') { s.archived = Boolean(payload.archived); return send(204); }
+      if (!sub && req.method === 'DELETE') {
+        // Comme OpenCode : supprime aussi les sessions filles.
+        for (const [childId, child] of fake.sessions) if (child.parentID === id) { fake.sessions.delete(childId); fake.messages.delete(childId); }
+        fake.sessions.delete(id);
+        fake.messages.delete(id);
+        return send(204);
+      }
       if (sub === '/message' && req.method === 'GET') return send(200, { data: [...fake.messages.get(id)].reverse(), cursor: {} });
       if (sub === '/permission' && req.method === 'GET') return send(200, { data: fake.pending.get(id) ?? [] });
       if (sub === '/form' && req.method === 'GET') return send(200, { data: [] });
@@ -477,4 +484,144 @@ test('sessions enregistrées : origine et libellé du registre conservés dans l
   assert.equal(entry.origin, 'claude');
   assert.equal(entry.label, 'Registre');
   assert.equal(entry.permission, 'ask');
+});
+
+/* ── Archivage et suppression ── */
+
+const mcpTool = async (name, args) => (await (await mcpCall(call(name, args))).json()).result;
+const refused = (result, pattern) => {
+  assert.equal(result.isError, true, 'refus attendu');
+  assert.match(result.content[0].text, pattern);
+};
+const mutations = () => fake.requests.filter((r) => r.method === 'DELETE' || r.method === 'PATCH');
+
+test('MCP : archive_session et delete_session sont annoncés, delete exige confirm et l’ordre exprès d’Armand', async () => {
+  const tools = (await (await mcpCall(rpc('tools/list'))).json()).result.tools;
+  const archive = tools.find((t) => t.name === 'archive_session');
+  const del = tools.find((t) => t.name === 'delete_session');
+  assert.ok(archive && del);
+  assert.deepEqual(del.inputSchema.required, ['session_id', 'confirm']);
+  assert.equal(del.inputSchema.properties.session_id.type, 'string');
+  assert.match(del.description, /ordre exprès d.Armand/);
+  assert.match(del.description, /définitiv/i);
+  assert.match(archive.description, /réversible/);
+});
+
+test('archive_session et delete_session refusent une session qui tourne', async () => {
+  addExternal('ses_tourne0000001', 'Travail en cours');
+  fake.active.add('ses_tourne0000001');
+  try {
+    refused(await mcpTool('archive_session', { session_id: 'ses_tourne0000001' }), /en cours/);
+    refused(await mcpTool('delete_session', { session_id: 'ses_tourne0000001', confirm: true }), /en cours/);
+  } finally {
+    fake.active.delete('ses_tourne0000001');
+  }
+  assert.ok(fake.sessions.has('ses_tourne0000001'));
+  assert.equal(fake.sessions.get('ses_tourne0000001').archived, false);
+});
+
+test('archive_session et delete_session refusent une session qui attend une réponse (permission en attente)', async () => {
+  addExternal('ses_attend0000001', 'Attend Armand');
+  fake.pending.set('ses_attend0000001', [{ id: 'per_a' }]);
+  try {
+    refused(await mcpTool('archive_session', { session_id: 'ses_attend0000001' }), /attente/);
+    refused(await mcpTool('delete_session', { session_id: 'ses_attend0000001', confirm: true }), /attente/);
+  } finally {
+    fake.pending.delete('ses_attend0000001');
+  }
+  assert.ok(fake.sessions.has('ses_attend0000001'));
+  assert.equal(fake.sessions.get('ses_attend0000001').archived, false);
+});
+
+test('une session dont un sous-agent tourne ne peut être ni archivée ni supprimée (la suppression emporte les filles)', async () => {
+  addExternal('ses_mere000000001', 'Mère au repos');
+  addExternal('ses_fille00000001', 'Fille active', { parentID: 'ses_mere000000001' });
+  fake.active.add('ses_fille00000001');
+  try {
+    refused(await mcpTool('archive_session', { session_id: 'ses_mere000000001' }), /sous-agent/);
+    refused(await mcpTool('delete_session', { session_id: 'ses_mere000000001', confirm: true }), /sous-agent/);
+  } finally {
+    fake.active.delete('ses_fille00000001');
+  }
+  assert.ok(fake.sessions.has('ses_mere000000001') && fake.sessions.has('ses_fille00000001'));
+});
+
+test('delete_session sans confirm: true (absent, faux, texte) : refusé, rien n’est supprimé', async () => {
+  addExternal('ses_garde00000001', 'À garder');
+  const before = mutations().length;
+  for (const confirm of [undefined, false, 'true', 1, 'oui']) {
+    refused(await mcpTool('delete_session', { session_id: 'ses_garde00000001', ...(confirm === undefined ? {} : { confirm }) }), /confirm/);
+  }
+  assert.ok(fake.sessions.has('ses_garde00000001'));
+  assert.equal(mutations().length, before);
+});
+
+test('delete_session : une seule session précise par appel, jamais de suppression en masse', async () => {
+  addExternal('ses_masse00000001', 'Masse un');
+  addExternal('ses_masse00000002', 'Masse deux');
+  const before = mutations().length;
+  for (const session_id of [['ses_masse00000001', 'ses_masse00000002'], '*', 'ses_masse00000001,ses_masse00000002', 'all', '']) {
+    refused(await mcpTool('delete_session', { session_id, confirm: true }), /session_id/);
+  }
+  refused(await mcpTool('delete_session', { search: 'Masse', confirm: true }), /session_id/);
+  refused(await mcpTool('archive_session', { session_id: ['ses_masse00000001'] }), /session_id/);
+  assert.ok(fake.sessions.has('ses_masse00000001') && fake.sessions.has('ses_masse00000002'));
+  assert.equal(mutations().length, before);
+});
+
+test('delete_session sur une session inconnue : erreur, rien d’appelé', async () => {
+  const before = mutations().length;
+  refused(await mcpTool('delete_session', { session_id: 'ses_inexistant99', confirm: true }), /inconnue/);
+  refused(await mcpTool('archive_session', { session_id: 'ses_inexistant99' }), /inconnue/);
+  assert.equal(mutations().length, before);
+});
+
+test('archive_session archive une session au repos : titre renvoyé, exclue de list_sessions par défaut, visible avec include_archived', async () => {
+  addExternal('ses_archive0000001', 'Terminée à ranger');
+  const out = toolResult(await (await mcpCall(call('archive_session', { session_id: 'ses_archive0000001' }))).json());
+  assert.deepEqual(out, { id: 'ses_archive0000001', title: 'Terminée à ranger', archived: true });
+  assert.equal(fake.sessions.get('ses_archive0000001').archived, true);
+  assert.deepEqual(fake.requests.findLast((r) => r.method === 'PATCH').payload, { archived: true });
+
+  assert.ok(!(await listOf()).some((s) => s.id === 'ses_archive0000001'));
+  const viaMcp = toolResult(await (await mcpCall(call('list_sessions', {}))).json()).sessions;
+  assert.ok(!viaMcp.some((s) => s.id === 'ses_archive0000001'));
+  assert.ok((await listOf('?include_archived=true')).some((s) => s.id === 'ses_archive0000001' && s.archived));
+
+  const again = toolResult(await (await mcpCall(call('archive_session', { session_id: 'ses_archive0000001' }))).json());
+  assert.equal(again.archived, true);
+});
+
+test('delete_session avec confirm: true supprime une session jetable au repos, renvoie son titre, nettoie le registre et le journal', async () => {
+  const { id } = await (await create({ label: 'Jetable' })).json();
+  await untilIdle(id);
+  assert.ok(JSON.parse(readFileSync(join(dir, 'claude-sessions.json'), 'utf8'))[id]);
+
+  const out = toolResult(await (await mcpCall(call('delete_session', { session_id: id, confirm: true }))).json());
+  assert.deepEqual(out, { id, title: 'Claude · Jetable', deleted: true });
+  assert.ok(fake.requests.some((r) => r.method === 'DELETE' && r.url === `/api/session/${id}`));
+  assert.equal(fake.sessions.has(id), false);
+  assert.ok(!(await listOf('?include_archived=true')).some((s) => s.id === id));
+  assert.equal(JSON.parse(readFileSync(join(dir, 'claude-sessions.json'), 'utf8'))[id], undefined);
+  assert.equal((await api(`/api/claude/sessions/${id}`)).status, 404);
+
+  const log = readFileSync(join(dir, 'claude-calls.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const line = log.findLast((l) => l.tool === 'delete_session');
+  assert.equal(line.target, id);
+  assert.equal(line.title, 'Claude · Jetable');
+});
+
+test('la suppression d’une session mère emporte ses filles au repos', async () => {
+  addExternal('ses_mere000000002', 'Mère jetable');
+  addExternal('ses_fille00000002', 'Fille jetable', { parentID: 'ses_mere000000002' });
+  const out = toolResult(await (await mcpCall(call('delete_session', { session_id: 'ses_mere000000002', confirm: true }))).json());
+  assert.equal(out.deleted, true);
+  assert.equal(fake.sessions.has('ses_fille00000002'), false);
+});
+
+test('archive et suppression ne sont pas exposées en REST', async () => {
+  addExternal('ses_rest0000000001', 'REST');
+  assert.equal((await api('/api/claude/sessions/ses_rest0000000001', { method: 'DELETE' })).status, 405);
+  assert.equal((await api('/api/claude/sessions/ses_rest0000000001/archive', { method: 'POST' })).status, 404);
+  assert.ok(fake.sessions.has('ses_rest0000000001'));
 });
